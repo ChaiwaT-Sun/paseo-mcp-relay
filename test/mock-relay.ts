@@ -5,7 +5,8 @@ import type { AddressInfo } from "node:net";
  * A local stand-in for a relay, implementing the same contract:
  *   POST /plugin/poll   (Bearer) {machine_id, paseo_version, capabilities} -> 200 {command} | 204 after holdMs
  *   POST /plugin/result (Bearer) {id, machine_id, ok, data | error}  -> 204 | 409 machine mismatch | 413 too large
- *   GET  /plugin/health (Bearer) -> {ok, machine, server_time};  GET /healthz -> {ok}
+ *   GET  /plugin/health (Bearer) -> {ok, machine, owner, server_time};  GET /healthz -> {ok}
+ *   POST /plugin/enroll (no auth) {pairing_code, machine_id?} -> {machine_id, owner, token} | 401 | 409 | 429
  * Plus local-only admin endpoints for driving it:
  *   POST /admin/enqueue {tool, args?, ttl_ms?, id?, expires_at?} -> {id}
  *   GET  /admin/results                                            -> [results]
@@ -22,6 +23,10 @@ export interface MockRelayOptions {
   token: string;
   /** Machine name bound to the token. A poll or result naming another machine gets 403. */
   machineId?: string;
+  /** Pairing codes /plugin/enroll accepts once each: normalized code -> machine name. */
+  pairingCodes?: Record<string, string>;
+  /** Answer the next N enroll calls with this status (for retry tests). */
+  failNextEnrolls?: { count: number; status: number };
   /** Results larger than this get 413 (the real relay: 256 KiB). */
   maxResultBytes?: number;
   holdMs?: number;
@@ -41,6 +46,7 @@ export class MockRelay {
   failNextPolls: { count: number; status: number } | undefined;
   rejectedResults = 0;
   healthChecks = 0;
+  readonly enrolls: Array<{ auth: string | undefined; body: unknown }> = [];
 
   constructor(private readonly options: MockRelayOptions) {
     this.failNextPolls = options.failNextPolls;
@@ -122,10 +128,27 @@ export class MockRelay {
     const body = req.method === "POST" ? await readJson(req) : undefined;
 
     if (url.pathname === "/healthz" && req.method === "GET") return json(res, 200, { ok: true });
+    if (url.pathname === "/plugin/enroll" && req.method === "POST") {
+      this.enrolls.push({ auth: req.headers.authorization, body });
+      const fail = this.options.failNextEnrolls;
+      if (fail && fail.count > 0) {
+        fail.count -= 1;
+        res.setHeader("retry-after", "0");
+        return json(res, fail.status, { error: "too_many_attempts" });
+      }
+      const input = body as { pairing_code?: string; machine_id?: string };
+      const code = String(input?.pairing_code ?? "").replace(/[\s-]/g, "").toUpperCase();
+      const machine = this.options.pairingCodes?.[code];
+      if (!machine) return json(res, 401, { error: "invalid_pairing_code" });
+      if (input.machine_id && input.machine_id !== machine) return json(res, 409, { error: "machine_mismatch", machine });
+      delete this.options.pairingCodes![code];
+      this.options.machineId = machine;
+      return json(res, 200, { machine_id: machine, owner: "alice", token: this.options.token, relay_url: this.url });
+    }
     if (url.pathname === "/plugin/health" && req.method === "GET") {
       this.healthChecks += 1;
       if (!this.authorized(req)) return json(res, 401, { error: "unauthorized" });
-      return json(res, 200, { ok: true, machine: this.options.machineId ?? "office", server_time: new Date().toISOString() });
+      return json(res, 200, { ok: true, machine: this.options.machineId ?? "office", owner: "alice", server_time: new Date().toISOString() });
     }
 
     if (url.pathname === "/plugin/poll" && req.method === "POST") {

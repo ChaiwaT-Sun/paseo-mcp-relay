@@ -6,6 +6,7 @@ type Listener = (status: RelayStatus) => void;
 export class StatusStore {
   private status: RelayStatus = {
     machineId: null,
+    owner: null,
     state: "connecting",
     daemonConnected: false,
     relayHost: null,

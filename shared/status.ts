@@ -7,7 +7,9 @@ import { z } from "zod";
  */
 export const relayStatusSchema = z.object({
   machineId: z.string().nullable(),
-  state: z.enum(["not_configured", "connecting", "connected", "disconnected", "unauthorized", "stopped"]),
+  /** Relay account that owns this machine, from /plugin/health or /plugin/enroll. */
+  owner: z.string().nullable(),
+  state: z.enum(["not_configured", "pairing", "connecting", "connected", "disconnected", "unauthorized", "stopped"]),
   daemonConnected: z.boolean(),
   relayHost: z.string().nullable(),
   lastPollAt: z.string().nullable(),

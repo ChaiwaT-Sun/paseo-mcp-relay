@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { loadConfig, relayHost } from "./server/config";
 import { PaseoBackend } from "./server/paseo-backend";
+import { resolveCredentials } from "./server/pairing";
 import { RelayClient } from "./server/relay-client";
 import { RelayLoop } from "./server/relay-loop";
 import { StatusStore } from "./server/status-store";
@@ -12,6 +13,7 @@ export default function contribute(server: PluginServerContext) {
   let loop: RelayLoop | null = null;
   let backend: PaseoBackend | null = null;
   let stopped = false;
+  const abort = new AbortController();
 
   server.handle(relayStatusSubscription, async (_input, { push, signal }) => {
     await push(status.get());
@@ -31,22 +33,27 @@ export default function contribute(server: PluginServerContext) {
     }
     const { config } = result;
     for (const warning of result.warnings) log(`[mcp-relay] warning: ${warning}`);
-    status.update({ machineId: config.machine_id, relayHost: relayHost(config.relay_url) });
+    status.update({ machineId: config.machine_id ?? null, relayHost: relayHost(config.relay_url) });
+
+    const relay = new RelayClient({ relayUrl: config.relay_url, token: config.token ?? "" });
+    const credentials = await resolveCredentials({
+      config,
+      configPath: result.path,
+      relay,
+      status,
+      log,
+      signal: abort.signal,
+    });
+    if (!credentials || stopped) return;
 
     backend = new PaseoBackend({
       daemonUrl: config.daemon_url,
       password: config.daemon_password,
       onStateChange: (connected) => status.update({ daemonConnected: connected }),
     });
-    loop = new RelayLoop({
-      machineId: config.machine_id,
-      relay: new RelayClient({ relayUrl: config.relay_url, token: config.token }),
-      backend,
-      status,
-      log,
-    });
+    loop = new RelayLoop({ machineId: credentials.machineId, relay, backend, status, log });
     loop.start();
-    log(`[mcp-relay] started for machine "${config.machine_id}" -> ${relayHost(config.relay_url)}`);
+    log(`[mcp-relay] started for machine "${credentials.machineId}" -> ${relayHost(config.relay_url)}`);
   })().catch((error) => {
     status.update({ state: "disconnected", lastError: "failed to start" });
     log(`[mcp-relay] failed to start: ${error instanceof Error ? error.name : "error"}`);
@@ -54,6 +61,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     stopped = true;
+    abort.abort();
     await starting;
     await loop?.stop();
     await backend?.close();

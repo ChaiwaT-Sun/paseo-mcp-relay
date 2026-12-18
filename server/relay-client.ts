@@ -16,7 +16,40 @@ export interface PollBody {
 /** GET /plugin/health: the machine name the relay has bound to this token. */
 export interface RelayHealth {
   machine: string;
+  owner: string | null;
   serverTime: string | null;
+}
+
+export interface EnrollBody {
+  pairing_code: string;
+  machine_id?: string;
+  paseo_version?: string;
+  plugin_version?: string;
+}
+
+export interface Enrollment {
+  machine_id: string;
+  owner: string | null;
+  token: string;
+}
+
+/** A pairing attempt the relay refused for good (bad/used code, name taken, name mismatch). */
+export class EnrollRejectedError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(
+      code === "invalid_pairing_code"
+        ? "pairing code is invalid, expired or already used; create a new one on the relay"
+        : code === "machine_name_taken"
+          ? "machine name is already taken on the relay"
+          : code === "machine_mismatch"
+            ? "config machine_id differs from the machine this pairing code is for"
+            : `relay refused pairing (HTTP ${status})`,
+    );
+    this.name = "EnrollRejectedError";
+  }
 }
 
 export const commandSchema = z.object({
@@ -61,13 +94,27 @@ export interface RelayClientOptions {
 
 export class RelayClient {
   private readonly base: string;
-  private readonly token: string;
+  private token: string;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: RelayClientOptions) {
     this.base = options.relayUrl.replace(/\/+$/, "");
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  /** Exchanges a one-time pairing code for this machine's token. Sends no Authorization header. */
+  async enroll(body: EnrollBody, signal: AbortSignal): Promise<Enrollment> {
+    const response = await this.request("POST", "/plugin/enroll", body, signal, HEALTH_TIMEOUT_MS, false);
+    const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+    if (response.status === 401 || response.status === 409 || response.status === 400) {
+      throw new EnrollRejectedError(response.status, typeof json?.error === "string" ? json.error : "rejected");
+    }
+    if (!response.ok) throw new RelayHttpError(response.status, "enroll", retryAfter(response));
+    if (!json || typeof json.token !== "string" || json.token.length < 16 || typeof json.machine_id !== "string") {
+      throw new RelayHttpError(502, "enroll");
+    }
+    return { machine_id: json.machine_id, token: json.token, owner: typeof json.owner === "string" ? json.owner : null };
   }
 
   /** Asks the relay which machine this token belongs to. */
@@ -77,9 +124,13 @@ export class RelayClient {
       await response.body?.cancel().catch(() => {});
       throw new RelayHttpError(response.status, "health", retryAfter(response));
     }
-    const json = (await response.json().catch(() => null)) as { machine?: unknown; server_time?: unknown } | null;
+    const json = (await response.json().catch(() => null)) as { machine?: unknown; owner?: unknown; server_time?: unknown } | null;
     if (!json || typeof json.machine !== "string" || !json.machine) throw new RelayHttpError(502, "health");
-    return { machine: json.machine, serverTime: typeof json.server_time === "string" ? json.server_time : null };
+    return {
+      machine: json.machine,
+      owner: typeof json.owner === "string" ? json.owner : null,
+      serverTime: typeof json.server_time === "string" ? json.server_time : null,
+    };
   }
 
   async poll(body: PollBody, signal: AbortSignal): Promise<PollOutcome> {
@@ -107,6 +158,11 @@ export class RelayClient {
     return { kind: "command", command: parsed.data };
   }
 
+  /** Switches to the token issued by /plugin/enroll. */
+  setToken(token: string): void {
+    this.token = token;
+  }
+
   async sendResult(body: RelayResultBody, signal: AbortSignal): Promise<void> {
     const response = await this.request("POST", "/plugin/result", body, signal, RESULT_TIMEOUT_MS);
     await response.body?.cancel().catch(() => {});
@@ -119,6 +175,7 @@ export class RelayClient {
     body: unknown,
     signal: AbortSignal,
     timeoutMs: number,
+    withAuth = true,
   ): Promise<Response> {
     // Combine the caller's signal with a timeout. (AbortSignal.any/timeout exist at runtime, but
     // React Native's global types hide them from this project's typecheck.)
@@ -132,7 +189,8 @@ export class RelayClient {
     if (signal.aborted) controller.abort();
     else signal.addEventListener("abort", abort, { once: true });
     try {
-      const headers: Record<string, string> = { authorization: `Bearer ${this.token}`, accept: "application/json" };
+      const headers: Record<string, string> = { accept: "application/json" };
+      if (withAuth) headers.authorization = `Bearer ${this.token}`;
       if (method === "POST") headers["content-type"] = "application/json";
       return await this.fetchImpl(`${this.base}${path}`, {
         method,

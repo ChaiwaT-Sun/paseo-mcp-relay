@@ -41,7 +41,8 @@ const STATE_LABEL: Record<RelayStatus["state"], string> = {
   connected: "Connected",
   connecting: "Connecting…",
   disconnected: "Disconnected",
-  unauthorized: "Disconnected (token rejected)",
+  unauthorized: "Token rejected: re-pair needed",
+  pairing: "Pairing…",
   not_configured: "Not configured",
   stopped: "Stopped",
 };
@@ -96,7 +97,9 @@ function RelayPopover({ theme }: PluginPopoverProps) {
         <View style={styles.root}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Dot color={stateColor(theme, status.state)} />
-            <Text style={styles.title}>{status.machineId ?? "Unconfigured machine"}</Text>
+            <Text style={styles.title}>
+              {status.machineId ? `${status.machineId}${status.owner ? ` (${status.owner})` : ""}` : "Unconfigured machine"}
+            </Text>
           </View>
           <Row theme={theme} label="Relay" value={STATE_LABEL[status.state]} />
           <Row theme={theme} label="Relay host" value={status.relayHost ?? "—"} />
@@ -119,7 +122,9 @@ function RelayPopover({ theme }: PluginPopoverProps) {
 
 export function RelaySidebarItem({ theme, openPopover }: PluginSidebarItemProps) {
   const { status } = useRelayStatus();
-  const label = status?.machineId ? `Relay · ${status.machineId}` : "MCP relay";
+  const label = status?.machineId
+    ? `Relay · ${status.machineId}${status.owner ? ` (${status.owner})` : ""}`
+    : "MCP relay";
   return (
     <SidebarRow
       icon="RadioTower"

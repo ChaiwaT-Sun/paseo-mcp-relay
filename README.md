@@ -8,111 +8,92 @@ Claude / MCP client  ──►  your relay (HTTPS)  ◄──  this plugin (outb
 
 The connection is **outbound only**: the plugin polls the relay over HTTPS, so your machine needs no open ports, tunnel or public address.
 
-> **A relay is required.** This repository is only the plugin, the machine side. It does nothing until it is pointed at a relay server that speaks the protocol described in [Relay protocol](#relay-protocol). The relay issues one token per machine and publishes the tools to MCP clients. If someone runs a relay for you, they give you its URL, your machine name and your token.
+> **A relay is required.** This repository is only the plugin, the machine side. It does nothing without a relay server that speaks the protocol described in [Relay protocol](#relay-protocol). By default the plugin uses the team relay at `https://paseo.tomatolab.tech`; to use another relay, set `relay_url` in the config.
 
-## Prerequisites
+## Team install (paseo.tomatolab.tech)
 
-- **Paseo 0.21.1 or later**, with its daemon running on the machine (`paseo --version`).
+You need a relay account. An admin invites you; open the invite link and set your password.
+
+### Prerequisites
+
+- **Paseo 0.21.1 or later**, with its daemon running on this machine (`paseo --version`).
 - **Plugins enabled** in Paseo: Settings > Plugins > Enable plugins, or set `"pluginsEnabled": true` in `~/.paseo/config.json` and run `paseo reload`.
-- **Node.js 22+ and npm**. You only need them to run the tests; Paseo installs the plugin's dependencies itself.
-- From your relay operator:
-  - the **relay URL**, e.g. `https://relay.example.com`
-  - this machine's **name** (`machine_id`), e.g. `office`
-  - this machine's **token**
+- **git, Node.js 22+ and npm**.
 
-## Install
-
-### 1. Get the plugin
+### 1. Install the plugin
 
 ```bash
 git clone https://github.com/ChaiwaT-Sun/paseo-mcp-relay.git ~/paseo-mcp-relay
-cd ~/paseo-mcp-relay
-npm install
-npm run typecheck && npm test      # optional: 19 tests against a local mock relay
-```
-
-### 2. Create the config file
-
-The config lives **outside** the plugin folder, at `~/.paseo-mcp-relay/config.json`. Use one file per machine and never commit it.
-
-```bash
-mkdir -p ~/.paseo-mcp-relay && chmod 700 ~/.paseo-mcp-relay
-cp config.example.json ~/.paseo-mcp-relay/config.json
-chmod 600 ~/.paseo-mcp-relay/config.json
-$EDITOR ~/.paseo-mcp-relay/config.json
-```
-
-```json
-{
-  "relay_url": "https://relay.example.com",
-  "machine_id": "office",
-  "token": "PASTE-THIS-MACHINE'S-TOKEN-HERE"
-}
-```
-
-| Key | Required | Meaning |
-| --- | --- | --- |
-| `relay_url` | yes | Your relay's base URL. Must be `https://`. Plain `http://` is accepted only for `localhost`, for the mock relay. |
-| `machine_id` | yes | This machine's name. It must be the name the relay has for this token: 1–64 letters, digits, `.`, `_` or `-`. |
-| `token` | yes | This machine's token from the relay. It is sent only in the `Authorization: Bearer` header. |
-| `daemon_url` | no | Local Paseo daemon address. Default `127.0.0.1:6767`. |
-| `daemon_password` | no | Only if your local daemon has a password. |
-
-To keep the config somewhere else, set `PASEO_MCP_RELAY_CONFIG=/path/to/config.json` in the daemon's environment.
-
-### 3. Get a token
-
-Tokens come from the relay. Each machine gets its own, and the relay maps it to that machine's name. How you get yours depends on the relay. If it stores tokens as files on its server, copy yours straight into the config without printing it on screen:
-
-```bash
-ssh you@relay-host cat '~/path/to/tokens/office.token' | python3 -c '
-import json, os, sys
-p = os.path.expanduser("~/.paseo-mcp-relay/config.json")
-d = json.load(open(p)); d["token"] = sys.stdin.read().strip()
-open(p, "w").write(json.dumps(d, indent=2) + "\n")'
-chmod 600 ~/.paseo-mcp-relay/config.json
-```
-
-Don't paste tokens into chats, issues or commits. If one leaks, ask the relay operator to issue a new one.
-
-### 4. Install into Paseo
-
-```bash
+cd ~/paseo-mcp-relay && npm install
 paseo plugin install ~/paseo-mcp-relay      # use the absolute path of the clone
 paseo plugin enable paseo-mcp-relay         # if `paseo plugin ls` shows it disabled
 ```
 
-After you edit the config or pull a new version, run `paseo plugin reload paseo-mcp-relay`.
+### 2. Get a pairing code
 
-### 5. Check that it connects
+Sign in at **https://paseo.tomatolab.tech/account**. Under "Add machine", enter a name for this machine, for example `alice-laptop`, and click "Create pairing code". You get a code like `ABCD-EFGH`. It works once and expires after 15 minutes.
+
+### 3. Put the code in the config
 
 ```bash
-paseo plugin ls                             # paseo-mcp-relay  running  yes
+mkdir -p ~/.paseo-mcp-relay && chmod 700 ~/.paseo-mcp-relay
+printf '{\n  "pairing_code": "ABCD-EFGH"\n}\n' > ~/.paseo-mcp-relay/config.json   # your code
+chmod 600 ~/.paseo-mcp-relay/config.json
+paseo plugin reload paseo-mcp-relay
+```
+
+On start, the plugin trades the code for this machine's own token. It writes `token` and `machine_id` into the config (mode 600) and removes `pairing_code`. You never handle the token yourself.
+
+### 4. Check that it connects
+
+```bash
 paseo plugin logs paseo-mcp-relay
 ```
 
-A working setup logs:
-
 ```
-[mcp-relay] started for machine "office" -> relay.example.com
-[mcp-relay office] token verified for machine "office"
+[mcp-relay] paired as machine "alice-laptop" (owner alice); token saved to config
+[mcp-relay] started for machine "alice-laptop" -> paseo.tomatolab.tech
+[mcp-relay alice-laptop] token verified for machine "alice-laptop" (owner alice)
 ```
 
-After that the log stays quiet until a command arrives, then shows lines like `command cmd_… list_agents ok in 12ms`. The Paseo sidebar also shows a **Relay · office** row with the connection state.
+The Paseo sidebar shows **Relay · alice-laptop (alice)**. Your `/account` page lists the machine as online.
 
-You can also check the relay itself:
+### 5. Add the connector in Claude
 
-```bash
-curl -s https://relay.example.com/healthz          # {"ok":true}
-```
+In Claude, add a custom connector with the URL **`https://paseo.tomatolab.tech/mcp`** and sign in with your relay username and password. Claude sees only your own machines.
+
+### Troubleshooting
 
 | Log / panel shows | Meaning | Fix |
 | --- | --- | --- |
-| `not started: config file not found` | No config file | Do step 2 |
-| `invalid config: …` | Bad or missing key | Fix the field it names |
-| `token rejected (HTTP 401)` | Wrong token | Copy the token again (step 3) |
-| `token belongs to machine "X", but config machine_id is "Y"` | Name doesn't match the token | Set `machine_id` to `X` |
-| `network error (ECONNREFUSED)` / `request timed out` | Relay not reachable | Check `relay_url` and the relay; the plugin keeps retrying, waiting up to 60 s between tries |
+| `not started: config file not found` | No config file | Do step 3 |
+| `pairing failed: pairing code is invalid, expired or already used` | Bad, expired or already-used code | Create a new code (step 2), put it in the config, reload |
+| `pairing failed: machine name is already taken` | Someone else owns that name | Pick another name on `/account` |
+| `pairing attempt failed (… 429)` | Too many wrong codes from your network | The plugin waits and retries on its own |
+| `stopped polling: token rejected (HTTP 401): … re-pair` / panel "re-pair needed" | The machine was removed, or paired again on another install, which cancels this token | Create a new code, replace the config with `{"pairing_code": "NEW-CODE"}` (a leftover `token` would take priority over the code), then reload |
+| `token belongs to machine "X", but config machine_id is "Y"` | Config edited by hand | Set `machine_id` to `X`, or re-pair |
+| `network error (ECONNREFUSED)` / `request timed out` | Relay not reachable | Check `relay_url` and your network; the plugin keeps retrying, waiting up to 60 s between tries |
+
+## Config reference
+
+The config is `~/.paseo-mcp-relay/config.json`. It sits outside the plugin folder, and you should never commit it. To keep it elsewhere, set `PASEO_MCP_RELAY_CONFIG=/path/to/config.json` in the daemon's environment.
+
+| Key | Meaning |
+| --- | --- |
+| `relay_url` | Relay base URL. Default `https://paseo.tomatolab.tech`. Must be `https://`; plain `http://` is accepted only for `localhost`. |
+| `pairing_code` | One-time code from the relay. Used only when there is no `token`; removed after pairing. |
+| `machine_id` | This machine's name. Written by pairing. If set by hand, it must be the name the relay has for the token. |
+| `token` | This machine's token. Written by pairing, and sent only in the `Authorization: Bearer` header. When a token is present, `pairing_code` is ignored. |
+| `daemon_url` | Local Paseo daemon address. Default `127.0.0.1:6767`. |
+| `daemon_password` | Only if your local daemon has a password. |
+
+You need either `pairing_code`, or `token` plus `machine_id`. A relay without pairing codes can still hand out a token directly:
+
+```json
+{ "relay_url": "https://relay.example.com", "machine_id": "office", "token": "…" }
+```
+
+Don't paste tokens into chats, issues or commits. If one leaks, re-pair the machine: the new token cancels the old one.
 
 ## What the relay can do on your machine
 
@@ -137,14 +118,16 @@ Arguments are strict: unknown keys fail with `invalid_args`. The plugin sends th
 
 ## Relay protocol
 
-For anyone writing or running a relay. Every call sends `Authorization: Bearer <token>`, and the relay maps each token to one machine name.
+For anyone writing or running a relay. Every call except `/plugin/enroll` sends `Authorization: Bearer <token>`, and the relay maps each token to one machine name.
 
-- `GET /plugin/health` → `200 {"ok": true, "machine": "<name>", "server_time": "<ISO>"}`. The plugin calls it before the first poll and after any 401/403. If `machine` differs from `machine_id`, the plugin doesn't poll.
+- `POST /plugin/enroll` (no auth), body `{"pairing_code", "machine_id"?, "plugin_version"?}`, returns `200 {"machine_id", "owner", "token"}`. A `401`/`409` is final: the plugin shows the error and stops. On `429`/`5xx` it waits (`Retry-After` if given) and tries again.
+- `GET /plugin/health` → `200 {"ok": true, "machine": "<name>", "owner"?: "<user>", "server_time": "<ISO>"}`. The plugin calls it before the first poll. If `machine` differs from `machine_id`, it doesn't poll.
+- A `401`/`403` on health or poll means the token was revoked. The plugin stops and shows "re-pair needed" instead of retrying.
 - `POST /plugin/poll`, body `{"machine_id", "paseo_version", "plugin_version", "capabilities": [...], "tools": [{name, description, inputSchema}]}`. The relay holds the request for up to 25 s, then answers `200 {"command": {"id", "tool", "args", "expires_at"}}` or `204`. The client times out at 35 s, and on 429 it waits for `Retry-After`.
 - `POST /plugin/result`, body `{"id", "machine_id", "ok": true, "data"}` or `{"id", "machine_id", "ok": false, "error": "<code>: <message>"}`. `data` also carries `machine_id`. Network errors, 429 and 5xx are retried up to 3 times; 404 and 409 are final. On 413 the plugin sends a `too_large: …` error instead.
 - Results over 240 KiB are trimmed: the largest list drops items and the result gets `truncated: true` and `omitted_items`.
 - `expires_at` may be ISO-8601, epoch seconds or epoch milliseconds. The plugin skips expired commands without sending a result and stops a command at its `expires_at`. Up to 4 commands run at once, and duplicate ids are ignored.
-- After errors, the plugin waits 1 s, 2 s, 4 s … up to 60 s between retries, with ±20% jitter.
+- After other errors, the plugin waits 1 s, 2 s, 4 s … up to 60 s between retries, with ±20% jitter.
 
 ## Development
 
@@ -153,7 +136,8 @@ paseo-plugin.json       manifest (id: paseo-mcp-relay, requires Paseo >= 0.21.1)
 index.server.ts         daemon entry: config, poll loop, status stream
 index.client.tsx        app entry: sidebar row + status popover
 server/config.ts        reads ~/.paseo-mcp-relay/config.json
-server/relay-client.ts  /plugin/health, /plugin/poll, /plugin/result
+server/relay-client.ts  /plugin/enroll, /plugin/health, /plugin/poll, /plugin/result
+server/pairing.ts       pairing_code -> token, saved to the config
 server/relay-loop.ts    long-poll loop, backoff, expiry, dispatch, result posting
 server/tools.ts         allowlisted tools, argument schemas, Paseo SDK calls
 server/paseo-backend.ts SDK connection to the local daemon

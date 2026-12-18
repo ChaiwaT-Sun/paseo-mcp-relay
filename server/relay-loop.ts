@@ -2,7 +2,7 @@ import { parseExpiresAt, RelayHttpError, type RelayClient, type RelayCommand, ty
 import type { StatusStore } from "./status-store";
 import { ALLOWED_TOOLS, runTool, toolDefinitions, ToolError, type ToolBackend } from "./tools";
 
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 
 export const MAX_BACKOFF_MS = 60_000;
 const BASE_BACKOFF_MS = 1_000;
@@ -182,7 +182,17 @@ export class RelayLoop {
         this.failures += 1;
         const unauthorized =
           error instanceof MachineMismatchError || (error instanceof RelayHttpError && error.unauthorized);
-        if (unauthorized) this.verified = false;
+        if (unauthorized) {
+          // The token no longer works: the machine was removed, or paired again elsewhere (which
+          // revokes this token). Retrying cannot fix that, so stop until the user re-pairs.
+          const message =
+            error instanceof MachineMismatchError
+              ? `${error.message}; fix machine_id or re-pair`
+              : `${describeError(error)}: this machine was removed or paired again elsewhere. Create a new pairing code on the relay, put it in the config as pairing_code, and reload the plugin`;
+          status.update({ state: "unauthorized", lastError: message, nextRetryAt: null });
+          this.log(`stopped polling: ${message}`);
+          break;
+        }
         const retryAfterMs = error instanceof RelayHttpError ? error.retryAfterMs : null;
         const delay = retryAfterMs ?? (this.options.backoff ?? backoffDelay)(this.failures);
         const message = describeError(error);
@@ -202,7 +212,8 @@ export class RelayLoop {
     const health = await this.options.relay.health(this.signal);
     if (health.machine !== this.options.machineId) throw new MachineMismatchError(health.machine, this.options.machineId);
     this.verified = true;
-    this.log(`token verified for machine "${health.machine}"`);
+    this.options.status.update({ owner: health.owner });
+    this.log(`token verified for machine "${health.machine}"${health.owner ? ` (owner ${health.owner})` : ""}`);
   }
 
   private dispatch(command: RelayCommand): void {

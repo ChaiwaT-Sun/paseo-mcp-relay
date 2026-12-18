@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { loadConfig } from "../server/config";
+import { resolveCredentials } from "../server/pairing";
 import { RelayClient } from "../server/relay-client";
 import { backoffDelay, fitResult, MAX_BACKOFF_MS, MAX_RESULT_BYTES, RelayLoop, type LoopBackend } from "../server/relay-loop";
 import { StatusStore } from "../server/status-store";
@@ -134,7 +139,7 @@ describe("relay loop against a local mock relay", () => {
     const poll = relay.polls[0]!;
     assert.equal(poll.auth, `Bearer ${TOKEN}`);
     const { tools: _tools, ...rest } = poll.body as Record<string, unknown>;
-    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.2.0", capabilities: ALLOWED_TOOLS });
+    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.3.0", capabilities: ALLOWED_TOOLS });
     assert.ok(ALLOWED_TOOLS.includes("create_profile") && ALLOWED_TOOLS.includes("update_profile"));
   });
 
@@ -230,7 +235,7 @@ describe("relay loop against a local mock relay", () => {
     await startLoop();
     await relay.waitForPolls(1);
     const body = relay.polls[0]!.body as { plugin_version: string; tools: Array<{ name: string; inputSchema: { type: string } }> };
-    assert.equal(body.plugin_version, "0.2.0");
+    assert.equal(body.plugin_version, "0.3.0");
     assert.deepEqual(body.tools.map((t) => t.name), ALLOWED_TOOLS);
     assert.ok(body.tools.every((t) => t.inputSchema.type === "object"));
   });
@@ -310,7 +315,7 @@ describe("relay loop against a local mock relay", () => {
     assert.equal(status.get().state, "connected");
   });
 
-  it("reports unauthorized on 401 and keeps retrying", async () => {
+  it("stops with re-pair needed on 401 instead of retrying forever", async () => {
     loop = new RelayLoop({
       machineId: "office",
       relay: new RelayClient({ relayUrl: relay.url, token: "wrong-token-0123456789" }),
@@ -320,9 +325,23 @@ describe("relay loop against a local mock relay", () => {
       backoff: () => 20,
     });
     loop.start();
-    while (relay.healthChecks < 3) await new Promise((r) => setTimeout(r, 10));
-    assert.equal(status.get().state, "unauthorized");
+    while (status.get().state !== "unauthorized") await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(relay.healthChecks, 1, "no retries after a rejected token");
     assert.equal(relay.polls.length, 0, "never polls with a rejected token");
+    assert.match(status.get().lastError ?? "", /pairing code/);
+    assert.equal(status.get().nextRetryAt, null);
+  });
+
+  it("stops when a verified token is revoked mid-session (poll gets 401)", async () => {
+    await startLoop({ backoff: () => 20 });
+    await relay.waitForPolls(1);
+    relay.failNextPolls = { count: 100, status: 401 };
+    while (status.get().state !== "unauthorized") await new Promise((r) => setTimeout(r, 10));
+    const polls = relay.polls.length;
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(relay.polls.length, polls, "no more polls after 401");
+    assert.equal(status.get().owner, "alice");
   });
 
   it("stops promptly while a poll is held", async () => {
@@ -369,5 +388,83 @@ describe("backoffDelay", () => {
     assert.ok(backoffDelay(3) >= 3200 && backoffDelay(3) <= 4800);
     for (let n = 7; n < 30; n++) assert.ok(backoffDelay(n) <= MAX_BACKOFF_MS);
     assert.ok(backoffDelay(30) >= MAX_BACKOFF_MS * 0.8);
+  });
+});
+
+describe("pairing with a one-time code", () => {
+  let relay: MockRelay;
+  let dir: string;
+  let path: string;
+  let status: StatusStore;
+  const logs: string[] = [];
+
+  async function writeConfig(config: Record<string, unknown>) {
+    await writeFile(path, JSON.stringify(config), { mode: 0o600 });
+    const result = await loadConfig(path);
+    assert.ok(result.ok, result.ok ? "" : result.error);
+    return result.config;
+  }
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "relay-pairing-"));
+    path = join(dir, "config.json");
+    status = new StatusStore();
+  });
+
+  afterEach(async () => {
+    await relay?.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("enrolls, saves token and machine_id with mode 600, and removes pairing_code", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "alice-laptop" } }).start();
+    const config = await writeConfig({ relay_url: relay.url, pairing_code: "abcd-efgh", daemon_url: "127.0.0.1:7000" });
+    const client = new RelayClient({ relayUrl: config.relay_url, token: "" });
+    const creds = await resolveCredentials({ config, configPath: path, relay: client, status, log: (l) => logs.push(l), signal: new AbortController().signal });
+    assert.deepEqual(creds, { machineId: "alice-laptop", token: TOKEN });
+    assert.equal(relay.enrolls[0]!.auth, undefined, "enroll sends no Authorization header");
+    assert.equal((relay.enrolls[0]!.body as { pairing_code: string }).pairing_code, "ABCDEFGH");
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    assert.deepEqual(saved, { relay_url: relay.url, daemon_url: "127.0.0.1:7000", machine_id: "alice-laptop", token: TOKEN });
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.equal(status.get().owner, "alice");
+    assert.ok(!logs.join("\n").includes(TOKEN), "token never logged");
+  });
+
+  it("stops without retrying on an invalid code", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: {} }).start();
+    const config = await writeConfig({ relay_url: relay.url, pairing_code: "ZZZZ-ZZZZ" });
+    const creds = await resolveCredentials({ config, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: "" }), status, log: () => {}, signal: new AbortController().signal, backoff: () => 10 });
+    assert.equal(creds, null);
+    assert.equal(relay.enrolls.length, 1);
+    assert.equal(status.get().state, "not_configured");
+    assert.match(status.get().lastError ?? "", /invalid, expired or already used/);
+    assert.ok(JSON.parse(await readFile(path, "utf8")).pairing_code, "config left as is");
+  });
+
+  it("retries on 429 and then enrolls", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "alice-laptop" }, failNextEnrolls: { count: 2, status: 429 } }).start();
+    const config = await writeConfig({ relay_url: relay.url, pairing_code: "ABCDEFGH" });
+    const creds = await resolveCredentials({ config, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: "" }), status, log: () => {}, signal: new AbortController().signal, backoff: () => 10 });
+    assert.equal(creds?.machineId, "alice-laptop");
+    assert.equal(relay.enrolls.length, 3);
+  });
+
+  it("ignores pairing_code when a token is already configured", async () => {
+    relay = await new MockRelay({ token: TOKEN }).start();
+    const config = await writeConfig({ relay_url: relay.url, machine_id: "personal", token: TOKEN, pairing_code: "ABCDEFGH" });
+    const creds = await resolveCredentials({ config, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: TOKEN }), status, log: () => {}, signal: new AbortController().signal });
+    assert.deepEqual(creds, { machineId: "personal", token: TOKEN });
+    assert.equal(relay.enrolls.length, 0);
+  });
+
+  it("defaults relay_url and rejects a config with neither token nor pairing_code", async () => {
+    await writeFile(path, JSON.stringify({ pairing_code: "ABCDEFGH" }));
+    const ok = await loadConfig(path);
+    assert.ok(ok.ok && ok.config.relay_url === "https://paseo.tomatolab.tech");
+    await writeFile(path, JSON.stringify({ machine_id: "x" }));
+    const bad = await loadConfig(path);
+    assert.ok(!bad.ok && /pairing_code/.test(bad.error));
+    relay = await new MockRelay({ token: TOKEN }).start();
   });
 });

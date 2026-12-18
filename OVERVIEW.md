@@ -8,7 +8,7 @@ When the plugin loads, it first calls `GET {relay_url}/plugin/health` and stops 
 
 ## Setup
 
-Each machine needs a config file at `~/.paseo-mcp-relay/config.json` with `relay_url`, `machine_id` (the machine name the relay has for the token), and `token`. The file stays outside the plugin folder and should be readable only by you. Requires Paseo 0.21.1 or later.
+Each machine needs a config file at `~/.paseo-mcp-relay/config.json`: either a one-time `pairing_code` from the relay, which the plugin exchanges for its own `token` and `machine_id`, or a `token` and `machine_id` directly. `relay_url` defaults to `https://paseo.tomatolab.tech`. The file stays outside the plugin folder and should be readable only by you. Requires Paseo 0.21.1 or later.
 
 ## Capabilities
 
