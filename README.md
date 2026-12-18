@@ -31,14 +31,27 @@ paseo plugin enable paseo-mcp-relay         # if `paseo plugin ls` shows it disa
 
 ### 2. Add the connector in Claude
 
-In Claude, add a custom connector with the URL **`https://paseo.tomatolab.tech/mcp`**. On the connect page, enter the **team code** and **your name**. The relay creates your account and shows:
+In Claude, add a custom connector with the URL **`https://paseo.tomatolab.tech/mcp`**. On the connect page, enter the **team code** and **your name**. The relay creates your account and shows two codes:
 
-- an **account key** (`PSA-…`). Keep it somewhere safe; you need it to connect again later.
+- an **account code** (`PSA-…`). **It is shown only once, so save it** somewhere safe, such as a password manager. You need it to connect Claude again later.
 - a **pairing code** like `ABCD-EFGH`. It works once and expires after **30 minutes**.
 
 Leave that page open for the next step.
 
-### 3. Put the pairing code in the config
+### 3. Enter the pairing code in the plugin
+
+In Paseo, click **Relay · pair this machine** in the sidebar. Type the pairing code into the box and click **Pair**.
+
+The plugin trades the code for this machine's own token and saves the token and machine name to `~/.paseo-mcp-relay/config.json` (folder 700, file 600). It starts working right away, without a reload, and you never handle the token yourself. Then click **"กลับไปที่ Claude"** (back to Claude) on the connect page.
+
+The plugin proposes this computer's hostname as the machine name, for example `alices-macbook-pro`. The relay keeps that name if it's free; otherwise it picks one such as `alice-2`.
+
+If something goes wrong, the panel shows the reason under the box: the code is wrong, expired or already used; the name is taken; or there were too many wrong codes from your network. Ask Claude for a new code and try again.
+
+<details>
+<summary>Fallback: pair through the config file</summary>
+
+Put the code in the config yourself, then reload the plugin:
 
 ```bash
 mkdir -p ~/.paseo-mcp-relay && chmod 700 ~/.paseo-mcp-relay
@@ -47,13 +60,12 @@ chmod 600 ~/.paseo-mcp-relay/config.json
 paseo plugin reload paseo-mcp-relay
 ```
 
-Then click **"กลับไปที่ Claude"** (back to Claude) on the connect page.
-
-On start, the plugin trades the code for this machine's own token. It proposes this computer's hostname as the machine name, for example `alices-macbook-pro`. The relay keeps that name if it's free; otherwise it picks one such as `alice-2`. The plugin saves the token and the name the relay chose into the config (mode 600) and removes `pairing_code`. You never handle the token yourself.
-
-To choose the name yourself, add `"machine_id": "my-laptop"` next to `pairing_code`. If the name is taken by someone else, pairing fails and tells you so.
+To choose the machine name yourself, add `"machine_id": "my-laptop"` next to `pairing_code`. If someone else owns that name, pairing fails and says so.
+</details>
 
 ### 4. Check that it connects
+
+The sidebar row changes to **Relay · alices-macbook-pro (alice)** with a green dot. Click it to see the relay host, the last poll and the last command. Or run:
 
 ```bash
 paseo plugin logs paseo-mcp-relay
@@ -65,21 +77,23 @@ paseo plugin logs paseo-mcp-relay
 [mcp-relay alices-macbook-pro] token verified for machine "alices-macbook-pro" (owner alice)
 ```
 
-The Paseo sidebar shows **Relay · alices-macbook-pro (alice)**. In Claude, ask it to list your Paseo machines. Claude sees only your own machines.
+In Claude, ask it to list your Paseo machines. Claude sees only your own machines.
 
-### More machines or a new code
+### Later: reconnect Claude, add machines, re-pair
 
-Ask Claude **"ขอรหัสจับคู่ Paseo ใหม่"** ("give me a new Paseo pairing code"). The relay's `create_pairing_code` tool gives a fresh 30-minute code. Then repeat step 3 on that machine. Accounts with a password can also create codes at https://paseo.tomatolab.tech/account.
+- **Reconnect a connector** (new Claude account, or the connector was removed): add `https://paseo.tomatolab.tech/mcp` again and choose **"เคยเชื่อมแล้ว – ใช้รหัสบัญชีเดิม"** (already connected: use my existing account code). Then enter your `PSA-…` account code.
+- **Another machine, or a fresh code:** ask Claude **"ขอรหัสจับคู่ Paseo ใหม่"** ("give me a new Paseo pairing code"). You get a new 30-minute code. Enter it in the plugin panel on that machine.
+- **Re-pair this machine:** if the token is rejected (the machine was removed, or paired again elsewhere), the sidebar shows **Relay · re-pair needed** and the panel shows the code box. Enter a new code there. To re-pair a machine that still works, open the panel and click **Re-pair with a new code…**
 
 ### Troubleshooting
 
 | Log / panel shows | Meaning | Fix |
 | --- | --- | --- |
-| `not started: config file not found` | No config file | Do step 3 |
-| `pairing failed: pairing code is invalid, expired or already used` | Bad, expired (30 min) or already-used code | Ask Claude for a new code, put it in the config, reload |
+| Sidebar: **Relay · pair this machine** | Not paired yet | Enter a pairing code in the panel (step 3) |
+| `pairing failed: pairing code is invalid, expired or already used` | Bad, expired (30 min) or already-used code | Ask Claude for a new code and enter it in the panel |
 | `pairing failed: machine name is already taken` | Someone else owns the `machine_id` you set | Remove `machine_id` from the config, or choose another name |
 | `pairing attempt failed (… 429)` | Too many wrong codes from your network | The plugin waits and retries on its own |
-| `stopped polling: token rejected (HTTP 401): … re-pair` / panel "re-pair needed" | The machine was removed, or paired again on another install, which cancels this token | Ask Claude for a new code, replace the config with `{"pairing_code": "NEW-CODE"}` (a leftover `token` would take priority over the code), then reload |
+| `stopped polling: token rejected (HTTP 401): … re-pair` / panel "re-pair needed" | The machine was removed, or paired again on another install, which cancels this token | Enter a new code in the panel (sidebar shows **Relay · re-pair needed**) |
 | `token belongs to machine "X", but config machine_id is "Y"` | Config edited by hand | Set `machine_id` to `X`, or re-pair |
 | `network error (ECONNREFUSED)` / `request timed out` | Relay not reachable | Check `relay_url` and your network; the plugin keeps retrying, waiting up to 60 s between tries |
 
@@ -90,7 +104,7 @@ The config is `~/.paseo-mcp-relay/config.json`. It sits outside the plugin folde
 | Key | Meaning |
 | --- | --- |
 | `relay_url` | Relay base URL. Default `https://paseo.tomatolab.tech`. Must be `https://`; plain `http://` is accepted only for `localhost`. |
-| `pairing_code` | One-time code from the relay (valid 30 min). Used only when there is no `token`; removed after pairing. |
+| `pairing_code` | Fallback to the panel: a one-time code from the relay (valid 30 min). Used only when there is no `token`; removed after pairing. |
 | `machine_id` | This machine's name. Pairing writes the name the relay assigned. Optional before pairing (otherwise the hostname is proposed). With a `token`, it must be the token's machine. |
 | `token` | This machine's token. Written by pairing, and sent only in the `Authorization: Bearer` header. When a token is present, `pairing_code` is ignored. |
 | `daemon_url` | Local Paseo daemon address. Default `127.0.0.1:6767`. |

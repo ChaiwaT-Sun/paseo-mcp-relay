@@ -1,12 +1,13 @@
 import {
   type PluginSidebarItemProps,
   type PluginPopoverProps,
+  useRpc,
   useSubscription,
 } from "@getpaseo/plugin/client";
-import { ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { ScrollView, SidebarRow, TextInput } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
-import { Text, View } from "react-native";
-import { type RelayStatus, relayStatusSubscription } from "../shared/status";
+import { Pressable, Text, View } from "react-native";
+import { type RelayStatus, relayPairRpc, relayStatusSubscription } from "../shared/status";
 
 const NO_INPUT = {};
 
@@ -68,9 +69,104 @@ function Row({ theme, label, value }: { theme: Theme; label: string; value: stri
   );
 }
 
+/** True when the plugin cannot poll until it is paired (again). */
+function needsPairing(status: RelayStatus): boolean {
+  return status.state === "not_configured" || status.state === "unauthorized";
+}
+
+/** Code box + "Pair" button. The code goes to the plugin's server side, never to logs. */
+function PairForm({ theme, repair, onDone }: { theme: Theme; repair: boolean; onDone?: () => void }) {
+  const pair = useRpc(relayPairRpc);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const size = theme.fontSize?.sm ?? 13;
+  const ready = code.replace(/[\s-]/g, "").length === 8 && !busy;
+
+  async function submit() {
+    if (!ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await pair({ code });
+      if (result.ok) {
+        setCode("");
+        onDone?.();
+      } else {
+        setError(result.error ?? "Pairing failed");
+      }
+    } catch {
+      setError("Could not reach the plugin on this host");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <View style={{ gap: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: size, fontWeight: "600" }}>
+        {repair ? "Re-pair this machine" : "Pair this machine"}
+      </Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: size }}>
+        Enter the pairing code from the relay (shown when you connect Claude, valid 30 minutes, or ask Claude for a new one).
+      </Text>
+      <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+        <TextInput
+          value={code}
+          onChangeText={(text) => {
+            setCode(text.toUpperCase());
+            setError(null);
+          }}
+          onSubmitEditing={() => void submit()}
+          placeholder="ABCD-EFGH"
+          placeholderTextColor={theme.colors.foregroundMuted}
+          autoCapitalize="characters"
+          autoCorrect={false}
+          autoComplete="off"
+          maxLength={16}
+          editable={!busy}
+          accessibilityLabel="Pairing code"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderWidth: 1,
+            borderRadius: 6,
+            borderColor: error ? theme.colors.statusDanger : theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            color: theme.colors.foreground,
+            fontSize: size,
+            letterSpacing: 1,
+          }}
+        />
+        <Pressable
+          onPress={() => void submit()}
+          disabled={!ready}
+          accessibilityRole="button"
+          accessibilityLabel="Pair"
+          style={{
+            paddingHorizontal: 14,
+            paddingVertical: 7,
+            borderRadius: 6,
+            backgroundColor: theme.colors.accent,
+            opacity: ready ? 1 : 0.5,
+          }}
+        >
+          <Text style={{ color: theme.colors.accentForeground, fontSize: size, fontWeight: "600" }}>
+            {busy ? "Pairing…" : "Pair"}
+          </Text>
+        </Pressable>
+      </View>
+      {error ? <Text style={{ color: theme.colors.statusDanger, fontSize: size }}>{error}</Text> : null}
+    </View>
+  );
+}
+
 function RelayPopover({ theme }: PluginPopoverProps) {
   const { status, connection } = useRelayStatus();
   const now = useNow();
+  const [showRepair, setShowRepair] = useState(false);
   const styles = useMemo(
     () => ({
       root: { padding: 16, gap: 8, backgroundColor: theme.colors.surface0 },
@@ -113,7 +209,20 @@ function RelayPopover({ theme }: PluginPopoverProps) {
           {status.nextRetryAt && status.state !== "connected" ? (
             <Row theme={theme} label="Next retry" value={ago(status.nextRetryAt, now).replace(" ago", "")} />
           ) : null}
-          {status.lastError ? <Text style={styles.error}>{status.lastError}</Text> : null}
+          {status.lastError ? (
+            <Text style={needsPairing(status) ? { ...styles.error, color: theme.colors.statusDanger } : styles.error}>
+              {status.lastError}
+            </Text>
+          ) : null}
+          {needsPairing(status) ? (
+            <PairForm theme={theme} repair={status.state === "unauthorized"} />
+          ) : showRepair ? (
+            <PairForm theme={theme} repair onDone={() => setShowRepair(false)} />
+          ) : status.state !== "pairing" ? (
+            <Pressable onPress={() => setShowRepair(true)} accessibilityRole="button">
+              <Text style={{ ...styles.error, textDecorationLine: "underline" }}>Re-pair with a new code…</Text>
+            </Pressable>
+          ) : null}
         </View>
       </ScrollView>
     </View>
@@ -122,9 +231,14 @@ function RelayPopover({ theme }: PluginPopoverProps) {
 
 export function RelaySidebarItem({ theme, openPopover }: PluginSidebarItemProps) {
   const { status } = useRelayStatus();
-  const label = status?.machineId
-    ? `Relay · ${status.machineId}${status.owner ? ` (${status.owner})` : ""}`
-    : "MCP relay";
+  const label =
+    status && needsPairing(status)
+      ? status.state === "unauthorized"
+        ? "Relay · re-pair needed"
+        : "Relay · pair this machine"
+      : status?.machineId
+        ? `Relay · ${status.machineId}${status.owner ? ` (${status.owner})` : ""}`
+        : "MCP relay";
   return (
     <SidebarRow
       icon="RadioTower"

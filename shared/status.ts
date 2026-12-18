@@ -1,4 +1,4 @@
-import { defineSubscription } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /**
@@ -33,4 +33,11 @@ export const relayStatusSubscription = defineSubscription({
   name: "relay.status",
   input: z.object({}),
   event: relayStatusSchema,
+});
+
+/** Panel -> server: pair this machine with a one-time code from the relay. */
+export const relayPairRpc = defineRpc({
+  name: "relay.pair",
+  input: z.object({ code: z.string().max(64) }),
+  output: z.object({ ok: z.boolean(), error: z.string().nullable(), machineId: z.string().nullable() }),
 });

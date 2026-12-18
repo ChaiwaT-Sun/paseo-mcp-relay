@@ -8,7 +8,7 @@ When the plugin loads, it first calls `GET {relay_url}/plugin/health` and stops 
 
 ## Setup
 
-Each machine needs a config file at `~/.paseo-mcp-relay/config.json`: either a one-time `pairing_code` from the relay, which the plugin exchanges for its own `token` and `machine_id`, or a `token` and `machine_id` directly. `relay_url` defaults to `https://paseo.tomatolab.tech`. The file stays outside the plugin folder and should be readable only by you. Requires Paseo 0.21.1 or later.
+Pair a machine by entering a one-time pairing code in the plugin's sidebar panel; the plugin saves its own `token` and `machine_id` to `~/.paseo-mcp-relay/config.json`. As a fallback the config can hold the `pairing_code` itself, which the plugin exchanges for its own `token` and `machine_id`, or a `token` and `machine_id` directly. `relay_url` defaults to `https://paseo.tomatolab.tech`. The file stays outside the plugin folder and should be readable only by you. Requires Paseo 0.21.1 or later.
 
 ## Capabilities
 
@@ -16,4 +16,4 @@ Only these tools run: `list_workspaces`, `list_agents`, `get_agent_status`, `get
 
 ## Data
 
-Workspace and agent metadata, agent activity, and profiles are sent to the configured relay when it asks for them. The plugin logs only command ids, tool names, and HTTP status codes; it never logs the token, prompts, or agent output. A sidebar row shows the machine name, connection state, last poll time, and last command.
+Workspace and agent metadata, agent activity, and profiles are sent to the configured relay when it asks for them. The plugin logs only command ids, tool names, and HTTP status codes; it never logs the token, prompts, or agent output. A sidebar row shows the machine name, owner and connection state; its panel shows the last poll and command, and has a pairing-code box for pairing or re-pairing.

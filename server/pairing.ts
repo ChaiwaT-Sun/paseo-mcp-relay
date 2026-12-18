@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import { saveEnrollment, type RelayConfig } from "./config";
-import { EnrollRejectedError, RelayHttpError, type RelayClient } from "./relay-client";
+import { EnrollRejectedError, RelayHttpError, type Enrollment, type RelayClient } from "./relay-client";
 import { backoffDelay, PLUGIN_VERSION } from "./relay-loop";
 import type { StatusStore } from "./status-store";
 
@@ -31,6 +31,40 @@ export interface PairingOptions {
   proposedName?: string;
 }
 
+/** Normalizes a pairing code as the relay does: spaces and dashes removed, upper case. */
+export function normalizePairingCode(code: string): string {
+  return code.replace(/[\s-]/g, "").toUpperCase();
+}
+
+/**
+ * One /plugin/enroll exchange. If `name` was only a proposal and the code is bound to another name
+ * (409 machine_mismatch), asks again without a name; the relay does not count that against the
+ * code. Throws EnrollRejectedError (final) or RelayHttpError / network errors (retryable).
+ */
+export async function enrollWithCode(options: {
+  relay: RelayClient;
+  code: string;
+  name: string | undefined;
+  nameIsProposal: boolean;
+  signal: AbortSignal;
+  log: (line: string) => void;
+}): Promise<Enrollment> {
+  const body = (name: string | undefined) => ({
+    pairing_code: normalizePairingCode(options.code),
+    plugin_version: PLUGIN_VERSION,
+    ...(name ? { machine_id: name } : {}),
+  });
+  try {
+    return await options.relay.enroll(body(options.name), options.signal);
+  } catch (error) {
+    if (error instanceof EnrollRejectedError && error.code === "machine_mismatch" && options.nameIsProposal && options.name) {
+      options.log("[mcp-relay] pairing code is bound to another name; using the relay's name");
+      return await options.relay.enroll(body(undefined), options.signal);
+    }
+    throw error;
+  }
+}
+
 /**
  * Returns this machine's credentials. With a token and machine_id in the config, those are used and
  * any pairing_code is ignored. Otherwise the pairing_code is exchanged at /plugin/enroll, and the
@@ -43,29 +77,25 @@ export async function resolveCredentials(options: PairingOptions): Promise<{ mac
   if (!code) return null; // the config schema prevents this
 
   status.update({ state: "pairing", machineId: config.machine_id ?? null, lastError: null });
-  log("[mcp-relay] pairing with the relay using the pairing code");
-  // A configured machine_id must match a code bound to a name. Without one, propose the hostname;
-  // codes bound to a name reject any other name, so then try once more without a proposal.
-  let machineId = config.machine_id ?? options.proposedName ?? proposedMachineName();
-  const proposedOnly = !config.machine_id;
+  log("[mcp-relay] pairing with the relay using the pairing code from the config");
   for (let failures = 0; !signal.aborted; ) {
     try {
-      const enrolled = await relay.enroll(
-        { pairing_code: code, plugin_version: PLUGIN_VERSION, ...(machineId ? { machine_id: machineId } : {}) },
+      const enrolled = await enrollWithCode({
+        relay,
+        code,
+        // A machine_id set in the config must be honoured; otherwise the hostname is only a proposal.
+        name: config.machine_id ?? options.proposedName ?? proposedMachineName(),
+        nameIsProposal: !config.machine_id,
         signal,
-      );
+        log,
+      });
       await saveEnrollment(options.configPath, { token: enrolled.token, machine_id: enrolled.machine_id });
       relay.setToken(enrolled.token);
-      status.update({ machineId: enrolled.machine_id, owner: enrolled.owner, state: "connecting", nextRetryAt: null });
+      status.update({ machineId: enrolled.machine_id, owner: enrolled.owner, state: "connecting", nextRetryAt: null, lastError: null });
       log(`[mcp-relay] paired as machine "${enrolled.machine_id}"${enrolled.owner ? ` (owner ${enrolled.owner})` : ""}; token saved to config`);
       return { machineId: enrolled.machine_id, token: enrolled.token };
     } catch (error) {
       if (signal.aborted) return null;
-      if (error instanceof EnrollRejectedError && error.code === "machine_mismatch" && proposedOnly && machineId) {
-        log("[mcp-relay] pairing code is bound to another name; using the relay's name");
-        machineId = undefined;
-        continue;
-      }
       if (error instanceof EnrollRejectedError) {
         status.update({ state: "not_configured", lastError: `pairing failed: ${error.message}`, nextRetryAt: null });
         log(`[mcp-relay] pairing failed: ${error.message}`);

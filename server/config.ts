@@ -1,6 +1,6 @@
-import { chmod, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 
 /**
@@ -18,7 +18,7 @@ const machineIdSchema = z
   .trim()
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "machine_id must be 1-64 letters, digits, '.', '_' or '-'");
 
-const configSchema = z
+export const baseConfigSchema = z
   .object({
   relay_url: z
     .string()
@@ -41,7 +41,9 @@ const configSchema = z
   daemon_url: z.string().min(1).default("127.0.0.1:6767"),
   /** Only needed when the local daemon has a password set. */
   daemon_password: z.string().optional(),
-  })
+  });
+
+const configSchema = baseConfigSchema
   .refine((c) => (c.token && c.machine_id) || c.pairing_code, {
     message: "set either token and machine_id, or a pairing_code from the relay",
   });
@@ -91,13 +93,42 @@ export async function loadConfig(path = configPath()): Promise<ConfigResult> {
  * keeps every other key. Written to a temp file, chmod 600, then renamed over the config.
  */
 export async function saveEnrollment(path: string, enrolled: { token: string; machine_id: string }): Promise<void> {
-  const current = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+  let current: Record<string, unknown> = {};
+  try {
+    current = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // First pairing from the panel: create the folder, readable only by this user.
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  }
   const { pairing_code: _used, ...rest } = current;
   const next = { ...rest, machine_id: enrolled.machine_id, token: enrolled.token };
   const tmp = `${path}.tmp-${process.pid}`;
   await writeFile(tmp, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   await chmod(tmp, 0o600);
   await rename(tmp, path);
+}
+
+export type BaseConfig = z.infer<typeof baseConfigSchema>;
+
+/**
+ * Settings needed to pair from the panel: relay_url, daemon_url, daemon_password and any existing
+ * machine_id. A missing file gives the defaults. Credentials may be absent.
+ */
+export async function loadPairingSettings(path = configPath()): Promise<{ ok: true; config: BaseConfig } | { ok: false; error: string }> {
+  let json: unknown = {};
+  try {
+    json = JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") return { ok: false, error: code ? `cannot read config (${code})` : "config is not valid JSON" };
+  }
+  const parsed = baseConfigSchema.safeParse(json);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`);
+    return { ok: false, error: `invalid config: ${issues.join("; ")}` };
+  }
+  return { ok: true, config: parsed.data };
 }
 
 /** Host part of the relay URL, safe to show in UI and logs. */

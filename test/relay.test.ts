@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { loadConfig } from "../server/config";
+import { loadConfig, saveEnrollment } from "../server/config";
+import { RelayController } from "../server/controller";
 import { proposedMachineName, resolveCredentials } from "../server/pairing";
 import { RelayClient } from "../server/relay-client";
 import { backoffDelay, fitResult, MAX_BACKOFF_MS, MAX_RESULT_BYTES, RelayLoop, type LoopBackend } from "../server/relay-loop";
@@ -139,7 +140,7 @@ describe("relay loop against a local mock relay", () => {
     const poll = relay.polls[0]!;
     assert.equal(poll.auth, `Bearer ${TOKEN}`);
     const { tools: _tools, ...rest } = poll.body as Record<string, unknown>;
-    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.3.1", capabilities: ALLOWED_TOOLS });
+    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.4.0", capabilities: ALLOWED_TOOLS });
     assert.ok(ALLOWED_TOOLS.includes("create_profile") && ALLOWED_TOOLS.includes("update_profile"));
   });
 
@@ -235,7 +236,7 @@ describe("relay loop against a local mock relay", () => {
     await startLoop();
     await relay.waitForPolls(1);
     const body = relay.polls[0]!.body as { plugin_version: string; tools: Array<{ name: string; inputSchema: { type: string } }> };
-    assert.equal(body.plugin_version, "0.3.1");
+    assert.equal(body.plugin_version, "0.4.0");
     assert.deepEqual(body.tools.map((t) => t.name), ALLOWED_TOOLS);
     assert.ok(body.tools.every((t) => t.inputSchema.type === "object"));
   });
@@ -502,5 +503,133 @@ describe("pairing with a one-time code", () => {
     const bad = await loadConfig(path);
     assert.ok(!bad.ok && /pairing_code/.test(bad.error));
     relay = await new MockRelay({ token: TOKEN }).start();
+  });
+});
+
+describe("pairing from the panel (controller)", () => {
+  let relay: MockRelay;
+  let dir: string;
+  let path: string;
+  let status: StatusStore;
+  let controller: RelayController;
+  let logs: string[];
+
+  function makeController() {
+    const fake = fakeBackend();
+    controller = new RelayController({
+      status,
+      log: (l) => logs.push(l),
+      configPath: path,
+      proposedName: "bobs-mac",
+      backoff: () => 20,
+      createBackend: () => ({ ...fake.backend, close: async () => {} }),
+    });
+    return controller;
+  }
+
+  const until = async (check: () => boolean, ms = 3000) => {
+    const end = Date.now() + ms;
+    while (!check()) {
+      if (Date.now() > end) throw new Error("timed out");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "relay-panel-"));
+    path = join(dir, "nested", "config.json");
+    status = new StatusStore();
+    logs = [];
+  });
+
+  afterEach(async () => {
+    await controller?.stop();
+    await relay?.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("starts unpaired without a config, then pairs from the panel and polls without a reload", async () => {
+    relay = await new MockRelay({ token: TOKEN, holdMs: 200, pairingCodes: { ABCDEFGH: "*" } }).start();
+    makeController();
+    await controller.start();
+    assert.equal(status.get().state, "not_configured");
+    assert.match(status.get().lastError ?? "", /enter a pairing code/);
+
+    // The panel uses the default relay_url; point this test at the mock instead.
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ relay_url: relay.url }));
+    const result = await controller.pair("abcd-efgh");
+    assert.deepEqual(result, { ok: true, error: null, machineId: "bobs-mac" });
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    assert.deepEqual(saved, { relay_url: relay.url, machine_id: "bobs-mac", token: TOKEN });
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    await relay.waitForPolls(1);
+    await until(() => status.get().state === "connected");
+    assert.equal((relay.polls[0]!.body as { machine_id: string }).machine_id, "bobs-mac");
+    assert.ok(!logs.join("\n").includes(TOKEN), "token never logged");
+  });
+
+  it("rejects a malformed code without calling the relay", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "*" } }).start();
+    makeController();
+    const bad = await controller.pair("short");
+    assert.equal(bad.ok, false);
+    assert.match(bad.error ?? "", /8 letters or digits/);
+    assert.equal(relay.enrolls.length, 0, "invalid format never reaches the relay");
+  });
+
+  it("creates the config folder (700) and file (600) when none exists", async () => {
+    await saveEnrollment(path, { token: TOKEN, machine_id: "bobs-mac" });
+    assert.equal((await stat(dirname(path))).mode & 0o777, 0o700);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { machine_id: "bobs-mac", token: TOKEN });
+    relay = await new MockRelay({ token: TOKEN }).start();
+  });
+
+  it("shows a bad-code error and keeps a working machine connected", async () => {
+    relay = await new MockRelay({ token: TOKEN, machineId: "personal", holdMs: 200, pairingCodes: {} }).start();
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ relay_url: relay.url, machine_id: "personal", token: TOKEN }), { mode: 0o600 });
+    makeController();
+    await controller.start();
+    await until(() => status.get().state === "connected");
+
+    const bad = await controller.pair("ZZZZ-ZZZZ");
+    assert.equal(bad.ok, false);
+    assert.match(bad.error ?? "", /invalid, expired or already used/);
+    assert.equal(status.get().state, "connected", "a bad code does not disconnect");
+    assert.equal(JSON.parse(await readFile(path, "utf8")).token, TOKEN, "config untouched");
+
+    relay.enqueue({ tool: "list_workspaces" });
+    await relay.waitForResults(1);
+  });
+
+  it("re-pairs after the token is rejected and resumes polling", async () => {
+    relay = await new MockRelay({ token: TOKEN, machineId: "personal", holdMs: 200, pairingCodes: { JKMNPQRS: "personal" } }).start();
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ relay_url: relay.url, machine_id: "personal", token: "revoked-token-0123456789" }), { mode: 0o600 });
+    makeController();
+    await controller.start();
+    await until(() => status.get().state === "unauthorized");
+
+    const result = await controller.pair("JKMN PQRS");
+    assert.equal(result.ok, true);
+    assert.equal(result.machineId, "personal");
+    await until(() => status.get().state === "connected");
+    assert.equal(JSON.parse(await readFile(path, "utf8")).token, TOKEN);
+    relay.enqueue({ tool: "list_workspaces" });
+    await relay.waitForResults(1);
+    assert.equal(relay.results[0]!.machine_id, "personal");
+  });
+
+  it("still pairs from a pairing_code in the config file (fallback)", async () => {
+    relay = await new MockRelay({ token: TOKEN, holdMs: 200, pairingCodes: { ABCDEFGH: "*" } }).start();
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ relay_url: relay.url, pairing_code: "ABCD-EFGH" }), { mode: 0o600 });
+    makeController();
+    await controller.start();
+    await until(() => status.get().state === "connected");
+    assert.equal(JSON.parse(await readFile(path, "utf8")).machine_id, "bobs-mac");
+    assert.equal(JSON.parse(await readFile(path, "utf8")).pairing_code, undefined);
   });
 });
