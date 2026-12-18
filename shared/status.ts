@@ -1,0 +1,34 @@
+import { defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * Status of this machine's relay connection, streamed to the client panel.
+ * Contains no token, prompt, or agent output: only names, times, ids, and short error codes.
+ */
+export const relayStatusSchema = z.object({
+  machineId: z.string().nullable(),
+  state: z.enum(["not_configured", "connecting", "connected", "disconnected", "unauthorized", "stopped"]),
+  daemonConnected: z.boolean(),
+  relayHost: z.string().nullable(),
+  lastPollAt: z.string().nullable(),
+  lastCommand: z
+    .object({
+      id: z.string(),
+      tool: z.string(),
+      ok: z.boolean(),
+      at: z.string(),
+      errorCode: z.string().nullable(),
+    })
+    .nullable(),
+  lastError: z.string().nullable(),
+  nextRetryAt: z.string().nullable(),
+  capabilities: z.array(z.string()),
+});
+
+export type RelayStatus = z.infer<typeof relayStatusSchema>;
+
+export const relayStatusSubscription = defineSubscription({
+  name: "relay.status",
+  input: z.object({}),
+  event: relayStatusSchema,
+});

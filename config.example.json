@@ -1,0 +1,5 @@
+{
+  "relay_url": "https://relay.example.com",
+  "machine_id": "office",
+  "token": "PASTE-THIS-MACHINE'S-TOKEN-HERE"
+}

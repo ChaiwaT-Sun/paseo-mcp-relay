@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.tgz
+.DS_Store
+*.log
+npm-debug.log*
+coverage/
+
+# Secrets: the per-machine config lives in ~/.paseo-mcp-relay/config.json; never commit one here.
+config.json
+*.local.json
+*.bak
+*.token
+.env*
+.paseo-mcp-relay/

@@ -1,0 +1,373 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { RelayClient } from "../server/relay-client";
+import { backoffDelay, fitResult, MAX_BACKOFF_MS, MAX_RESULT_BYTES, RelayLoop, type LoopBackend } from "../server/relay-loop";
+import { StatusStore } from "../server/status-store";
+import { ALLOWED_TOOLS } from "../server/tools";
+import { MockRelay } from "./mock-relay";
+
+const TOKEN = "test-token-0123456789abcdef";
+const SECRET_PROMPT = "SECRET-PROMPT-do-not-log";
+const SECRET_OUTPUT = "SECRET-AGENT-OUTPUT-do-not-log";
+
+/** A fake Paseo SDK covering what the tools call. Records every call. */
+function fakeBackend() {
+  const calls: string[] = [];
+  let profiles: Array<Record<string, unknown>> = [
+    { id: "fast", name: "Fast", provider: "claude", model: "claude-haiku-5-5" },
+  ];
+  const agent = {
+    id: "agent-1",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    cwd: "/repo",
+    workspaceId: "ws-1",
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [],
+    title: "Fix tests",
+    createdAt: "2026-12-01T00:00:00Z",
+    updatedAt: "2026-12-01T00:00:00Z",
+    archivedAt: null,
+  };
+  const agentHandle = (id: string) => ({
+    id,
+    current: () => (id === "agent-1" ? agent : null),
+    refresh: async () => (id === "agent-1" ? { agent, project: null } : null),
+    send: async (_text: string, options: unknown) => {
+      calls.push(`send:${id}:${JSON.stringify(options)}`);
+    },
+    timeline: {
+      refetch: async () => ({
+        entries: [
+          { item: { type: "user_message", text: SECRET_PROMPT }, timestamp: "t1", turnId: "turn-1" },
+          { item: { type: "assistant_message", text: SECRET_OUTPUT }, timestamp: "t2", turnId: "turn-1" },
+          { item: { type: "tool_call", name: "Bash", status: "completed" }, timestamp: "t3", turnId: "turn-1" },
+        ],
+        hasOlder: false,
+        error: null,
+      }),
+    },
+  });
+  const paseo = {
+    workspaces: {
+      list: async () => {
+        calls.push("workspaces.list");
+        return {
+          entries: [{ id: "ws-1", name: "api", title: null, workspaceDirectory: "/repo", status: "idle", projectDisplayName: "api" }],
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref: (ws: { id: string }) => ({
+        agents: {
+          create: async (options: { config: { provider: string }; prompt: string }) => {
+            calls.push(`agents.create:${ws.id}:${options.config.provider}`);
+            return { id: "agent-2", current: () => ({ ...agent, id: "agent-2", status: "running" }) };
+          },
+        },
+      }),
+    },
+    agents: {
+      list: async (options: unknown) => {
+        calls.push(`agents.list:${JSON.stringify(options)}`);
+        return { entries: [{ agent, project: null }], pageInfo: { hasMore: false, nextCursor: null } };
+      },
+      ref: agentHandle,
+    },
+    providers: {
+      listModels: async () => ({ models: [{ id: "claude-opus-5-5", isDefault: true }] }),
+    },
+    config: {
+      get: async () => ({ requestId: "r", config: { agentProfiles: profiles } }),
+      patch: async (patch: { agentProfiles: Array<Record<string, unknown>> }) => {
+        calls.push(`config.patch:${patch.agentProfiles.length}`);
+        profiles = patch.agentProfiles;
+        return { requestId: "r", config: { agentProfiles: profiles } };
+      },
+    },
+  };
+  const backend: LoopBackend = {
+    paseo: paseo as never,
+    daemonVersion: "0.21.1",
+    ensureConnected: async () => {},
+    cancelAgent: async (id: string) => {
+      calls.push(`cancel:${id}`);
+    },
+  };
+  return { backend, calls, getProfiles: () => profiles };
+}
+
+describe("relay loop against a local mock relay", () => {
+  let relay: MockRelay;
+  let loop: RelayLoop;
+  let logs: string[];
+  let status: StatusStore;
+  let fake: ReturnType<typeof fakeBackend>;
+
+  async function startLoop(options: { backoff?: (n: number) => number } = {}) {
+    loop = new RelayLoop({
+      machineId: "office",
+      relay: new RelayClient({ relayUrl: relay.url, token: TOKEN }),
+      backend: fake.backend,
+      status,
+      log: (line) => logs.push(line),
+      ...options,
+    });
+    loop.start();
+  }
+
+  beforeEach(async () => {
+    relay = await new MockRelay({ token: TOKEN, machineId: "office", holdMs: 300 }).start();
+    logs = [];
+    status = new StatusStore();
+    fake = fakeBackend();
+  });
+
+  afterEach(async () => {
+    await loop?.stop();
+    await relay.stop();
+  });
+
+  it("polls with the Bearer token, paseo_version, and capabilities", async () => {
+    await startLoop();
+    await relay.waitForPolls(1);
+    const poll = relay.polls[0]!;
+    assert.equal(poll.auth, `Bearer ${TOKEN}`);
+    const { tools: _tools, ...rest } = poll.body as Record<string, unknown>;
+    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.2.0", capabilities: ALLOWED_TOOLS });
+    assert.ok(ALLOWED_TOOLS.includes("create_profile") && ALLOWED_TOOLS.includes("update_profile"));
+  });
+
+  it("re-polls immediately after a 204", async () => {
+    await startLoop();
+    await relay.waitForPolls(3, 5000);
+    const gap = relay.polls[2]!.at - relay.polls[1]!.at;
+    assert.ok(gap < 300 + 200, `gap between polls was ${gap}ms`);
+    assert.equal(status.get().state, "connected");
+    assert.ok(status.get().lastPollAt);
+  });
+
+  it("runs list_workspaces and includes machine_id in the result and every item", async () => {
+    await startLoop();
+    const id = relay.enqueue({ tool: "list_workspaces" });
+    await relay.waitForResults(1);
+    const result = relay.results[0] as { id: string; ok: boolean; data: { machine_id: string; workspaces: Array<{ machine_id: string }> } };
+    assert.equal(result.id, id);
+    assert.equal(result.ok, true);
+    assert.equal(result.data.machine_id, "office");
+    assert.equal(result.data.workspaces.length, 1);
+    assert.ok(result.data.workspaces.every((w) => w.machine_id === "office"));
+    assert.deepEqual(status.get().lastCommand && { tool: status.get().lastCommand!.tool, ok: status.get().lastCommand!.ok }, { tool: "list_workspaces", ok: true });
+  });
+
+  it("rejects tools outside the allowlist without touching Paseo", async () => {
+    await startLoop();
+    for (const tool of ["kill_agent", "create_terminal", "respond_to_permission", "archive_agent", "delete_profile", "__proto__"]) {
+      relay.enqueue({ tool });
+    }
+    await relay.waitForResults(6);
+    for (const result of relay.results) {
+      assert.equal(result.ok, false);
+      assert.match(result.error as string, /^tool_not_allowed: /);
+    }
+    assert.deepEqual(fake.calls, []);
+  });
+
+  it("skips expired commands without running or answering them", async () => {
+    await startLoop();
+    relay.enqueue({ tool: "cancel_agent", args: { agent_id: "agent-1" }, expires_at: new Date(Date.now() - 1000).toISOString() });
+    relay.enqueue({ tool: "cancel_agent", args: { agent_id: "agent-1" }, expires_at: Math.floor(Date.now() / 1000) - 5 });
+    const liveId = relay.enqueue({ tool: "list_profiles" });
+    await relay.waitForResults(1);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(relay.results.length, 1);
+    assert.equal(relay.results[0]!.id, liveId);
+    assert.ok(!fake.calls.some((c) => c.startsWith("cancel:")));
+    assert.equal(logs.filter((l) => l.includes("skipped expired")).length, 2);
+  });
+
+  it("validates arguments strictly", async () => {
+    await startLoop();
+    relay.enqueue({ tool: "send_agent_prompt", args: { agent_id: "agent-1" } });
+    relay.enqueue({ tool: "list_workspaces", args: { surprise: true } });
+    await relay.waitForResults(2);
+    assert.ok(relay.results.every((r) => r.ok === false && String(r.error).startsWith("invalid_args: ")));
+  });
+
+  it("sends the machine name on every poll and every result, including errors", async () => {
+    await startLoop();
+    relay.enqueue({ tool: "list_workspaces" });
+    relay.enqueue({ tool: "kill_agent" });
+    relay.enqueue({ tool: "get_agent_status", args: {} });
+    await relay.waitForResults(3);
+    assert.equal(relay.rejectedResults, 0);
+    assert.ok(relay.results.every((r) => r.machine_id === "office"));
+    assert.ok(relay.results.some((r) => r.ok === false));
+    assert.ok(relay.polls.every((p) => (p.body as { machine_id?: string }).machine_id === "office"));
+  });
+
+  it("refuses to poll when the token belongs to another machine", async () => {
+    await relay.stop();
+    relay = await new MockRelay({ token: TOKEN, machineId: "personal", holdMs: 300 }).start();
+    await startLoop({ backoff: () => 50 });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(relay.polls.length, 0);
+    assert.equal(status.get().state, "unauthorized");
+    assert.match(status.get().lastError ?? "", /token belongs to machine "personal"/);
+  });
+
+  it("sends a too_large error when the relay answers 413", async () => {
+    await relay.stop();
+    relay = await new MockRelay({ token: TOKEN, machineId: "office", holdMs: 300, maxResultBytes: 300 }).start();
+    await startLoop();
+    relay.enqueue({ tool: "list_workspaces" });
+    await relay.waitForResults(1);
+    assert.equal(relay.results[0]!.ok, false);
+    assert.match(String(relay.results[0]!.error), /^too_large: /);
+  });
+
+  it("sends tools with JSON schemas and plugin_version on every poll", async () => {
+    await startLoop();
+    await relay.waitForPolls(1);
+    const body = relay.polls[0]!.body as { plugin_version: string; tools: Array<{ name: string; inputSchema: { type: string } }> };
+    assert.equal(body.plugin_version, "0.2.0");
+    assert.deepEqual(body.tools.map((t) => t.name), ALLOWED_TOOLS);
+    assert.ok(body.tools.every((t) => t.inputSchema.type === "object"));
+  });
+
+  it("ignores a stray machine arg and every result passes the relay's strict schema", async () => {
+    await startLoop();
+    relay.enqueue({ tool: "list_workspaces", args: { machine: "office" } });
+    relay.enqueue({ tool: "kill_agent" });
+    await relay.waitForResults(2);
+    assert.equal(relay.results[0]!.ok, true);
+    assert.equal(relay.rejectedResults, 0);
+  });
+
+  it("runs the agent tools", async () => {
+    await startLoop();
+    relay.enqueue({ tool: "list_agents", args: { workspace_id: "ws-1" } });
+    relay.enqueue({ tool: "get_agent_status", args: { agent_id: "agent-1" } });
+    relay.enqueue({ tool: "get_agent_activity", args: { agent_id: "agent-1", limit: 10 } });
+    relay.enqueue({ tool: "create_agent", args: { workspace: "api", prompt: SECRET_PROMPT, profile: "Fast" } });
+    relay.enqueue({ tool: "create_agent", args: { workspace: "ws-1", prompt: SECRET_PROMPT } });
+    relay.enqueue({ tool: "send_agent_prompt", args: { agent_id: "agent-1", prompt: SECRET_PROMPT } });
+    relay.enqueue({ tool: "cancel_agent", args: { agent_id: "agent-1" } });
+    relay.enqueue({ tool: "get_agent_status", args: { agent_id: "nope" } });
+    await relay.waitForResults(8);
+    const byTool = (n: number) => relay.results[n] as { ok: boolean; data: Record<string, any>; error?: { code: string } };
+    // Commands run concurrently, so match results by id order of enqueue.
+    const results = Object.fromEntries(relay.results.map((r) => [r.id as string, r])) as Record<string, any>;
+    assert.equal(results["cmd-1"].data.agents[0].machine_id, "office");
+    assert.equal(results["cmd-2"].data.agent.status, "idle");
+    const activity = results["cmd-3"].data.items;
+    assert.ok(activity.every((i: { machine_id: string }) => i.machine_id === "office"));
+    assert.equal(activity[2].tool, "Bash");
+    assert.equal(results["cmd-4"].ok, true);
+    assert.equal(results["cmd-5"].ok, true);
+    assert.ok(fake.calls.includes("agents.create:ws-1:claude/claude-haiku-5-5"), "profile model used");
+    assert.ok(fake.calls.includes("agents.create:ws-1:claude/claude-opus-5-5"), "default model used");
+    assert.ok(fake.calls.includes('send:agent-1:{"activeTurnBehavior":"queue"}'));
+    assert.ok(fake.calls.includes("cancel:agent-1"));
+    assert.match(results["cmd-8"].error, /^agent_not_found: /);
+    void byTool;
+  });
+
+  it("creates and updates profiles through config.patch", async () => {
+    await startLoop();
+    relay.enqueue({ tool: "create_profile", args: { profile: { name: "Deep Review", provider: "claude", model: "claude-opus-5-5", systemPrompt: "Review carefully." } } });
+    await relay.waitForResults(1);
+    relay.enqueue({ tool: "update_profile", args: { profile_id: "deep-review", patch: { notes: "for PRs", system_prompt: null } } });
+    relay.enqueue({ tool: "create_profile", args: { profile: { id: "fast", name: "Dup", provider: "claude" } } });
+    relay.enqueue({ tool: "update_profile", args: { profile_id: "fast", patch: {} } });
+    await relay.waitForResults(4);
+    const byId = Object.fromEntries((relay.results as any[]).map((r) => [r.id, r]));
+    const [created, updated, dup, empty] = ["cmd-1", "cmd-2", "cmd-3", "cmd-4"].map((id) => byId[id]);
+    assert.equal(created.ok, true);
+    assert.equal(created.data.profile.id, "deep-review");
+    assert.equal(created.data.profile.machine_id, "office");
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.equal(updated.data.profile.notes, "for PRs");
+    assert.equal(updated.data.profile.system_prompt, null);
+    assert.equal(created.data.profile.system_prompt, "Review carefully.", "camelCase alias accepted");
+    assert.match(dup.error, /^profile_exists: /);
+    assert.match(empty.error, /^invalid_args: /);
+    assert.equal(fake.getProfiles().length, 2, "existing profile kept, one added");
+  });
+
+  it("backs off exponentially on errors and recovers", async () => {
+    relay.failNextPolls = { count: 3, status: 503 };
+    const delays: number[] = [];
+    await startLoop({
+      backoff: (n) => {
+        delays.push(n);
+        return 20;
+      },
+    });
+    await relay.waitForPolls(5);
+    assert.deepEqual(delays, [1, 2, 3]);
+    await relay.waitForPolls(6);
+    assert.equal(status.get().state, "connected");
+  });
+
+  it("reports unauthorized on 401 and keeps retrying", async () => {
+    loop = new RelayLoop({
+      machineId: "office",
+      relay: new RelayClient({ relayUrl: relay.url, token: "wrong-token-0123456789" }),
+      backend: fake.backend,
+      status,
+      log: (line) => logs.push(line),
+      backoff: () => 20,
+    });
+    loop.start();
+    while (relay.healthChecks < 3) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(status.get().state, "unauthorized");
+    assert.equal(relay.polls.length, 0, "never polls with a rejected token");
+  });
+
+  it("stops promptly while a poll is held", async () => {
+    relay = await (async () => {
+      await relay.stop();
+      return new MockRelay({ token: TOKEN, holdMs: 25_000 }).start();
+    })();
+    await startLoop();
+    await relay.waitForPolls(1);
+    const started = Date.now();
+    await loop.stop();
+    assert.ok(Date.now() - started < 1000, `stop took ${Date.now() - started}ms`);
+    assert.equal(status.get().state, "stopped");
+  });
+
+  it("never logs the token, prompts, or agent output", async () => {
+    relay.failNextPolls = { count: 1, status: 500 };
+    await startLoop({ backoff: () => 20 });
+    relay.enqueue({ tool: "send_agent_prompt", args: { agent_id: "agent-1", prompt: SECRET_PROMPT } });
+    relay.enqueue({ tool: "get_agent_activity", args: { agent_id: "agent-1" } });
+    relay.enqueue({ tool: "create_agent", args: { workspace: "missing", prompt: SECRET_PROMPT } });
+    await relay.waitForResults(3);
+    const all = logs.join("\n") + JSON.stringify(status.get());
+    for (const secret of [TOKEN, SECRET_PROMPT, SECRET_OUTPUT]) assert.ok(!all.includes(secret), `leaked ${secret}`);
+  });
+});
+
+describe("fitResult", () => {
+  it("trims the largest list under 256 KiB, keeping the newest activity", () => {
+    const items = Array.from({ length: 200 }, (_, n) => ({ n, text: "x".repeat(4000) }));
+    const fitted = fitResult({ machine_id: "office", items }) as { items: Array<{ n: number }>; truncated: boolean; omitted_items: number };
+    assert.ok(Buffer.byteLength(JSON.stringify(fitted)) <= MAX_RESULT_BYTES);
+    assert.equal(fitted.truncated, true);
+    assert.equal(fitted.items.at(-1)!.n, 199);
+    assert.equal(fitted.items.length + fitted.omitted_items, 200);
+    const small = { machine_id: "office", items: [1, 2] };
+    assert.equal(fitResult(small), small);
+  });
+});
+
+describe("backoffDelay", () => {
+  it("grows exponentially and caps at 60s", () => {
+    assert.ok(backoffDelay(1) <= 1200 && backoffDelay(1) >= 800);
+    assert.ok(backoffDelay(3) >= 3200 && backoffDelay(3) <= 4800);
+    for (let n = 7; n < 30; n++) assert.ok(backoffDelay(n) <= MAX_BACKOFF_MS);
+    assert.ok(backoffDelay(30) >= MAX_BACKOFF_MS * 0.8);
+  });
+});

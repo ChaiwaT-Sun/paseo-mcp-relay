@@ -1,0 +1,10 @@
+{
+  "id": "paseo-mcp-relay",
+  "name": "MCP relay",
+  "description": "Connects this machine's Paseo to a remote MCP relay by long-polling it for commands.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.1"
+  },
+  "build": [["npm", "ci", "--omit=dev"]]
+}
