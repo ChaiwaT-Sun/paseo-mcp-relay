@@ -2,7 +2,7 @@ import { parseExpiresAt, RelayHttpError, type RelayClient, type RelayCommand, ty
 import type { StatusStore } from "./status-store";
 import { ALLOWED_TOOLS, runTool, toolDefinitions, ToolError, type ToolBackend } from "./tools";
 
-export const PLUGIN_VERSION = "0.3.0";
+export const PLUGIN_VERSION = "0.3.1";
 
 export const MAX_BACKOFF_MS = 60_000;
 const BASE_BACKOFF_MS = 1_000;

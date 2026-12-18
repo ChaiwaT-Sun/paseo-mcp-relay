@@ -46,6 +46,8 @@ export class MockRelay {
   failNextPolls: { count: number; status: number } | undefined;
   rejectedResults = 0;
   healthChecks = 0;
+  /** Names owned by someone else, for unbound-code tests. */
+  readonly takenNames = new Set<string>();
   readonly enrolls: Array<{ auth: string | undefined; body: unknown }> = [];
 
   constructor(private readonly options: MockRelayOptions) {
@@ -140,10 +142,13 @@ export class MockRelay {
       const code = String(input?.pairing_code ?? "").replace(/[\s-]/g, "").toUpperCase();
       const machine = this.options.pairingCodes?.[code];
       if (!machine) return json(res, 401, { error: "invalid_pairing_code" });
-      if (input.machine_id && input.machine_id !== machine) return json(res, 409, { error: "machine_mismatch", machine });
+      // "*" = a code not bound to a name: the relay takes the proposed name if free, else "<owner>-<n>".
+      let assigned = machine;
+      if (machine === "*") assigned = input.machine_id && !this.takenNames.has(input.machine_id) ? input.machine_id : "alice-1";
+      else if (input.machine_id && input.machine_id !== machine) return json(res, 409, { error: "machine_mismatch", machine });
       delete this.options.pairingCodes![code];
-      this.options.machineId = machine;
-      return json(res, 200, { machine_id: machine, owner: "alice", token: this.options.token, relay_url: this.url });
+      this.options.machineId = assigned;
+      return json(res, 200, { machine_id: assigned, owner: "alice", token: this.options.token, relay_url: this.url });
     }
     if (url.pathname === "/plugin/health" && req.method === "GET") {
       this.healthChecks += 1;

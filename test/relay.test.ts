@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { loadConfig } from "../server/config";
-import { resolveCredentials } from "../server/pairing";
+import { proposedMachineName, resolveCredentials } from "../server/pairing";
 import { RelayClient } from "../server/relay-client";
 import { backoffDelay, fitResult, MAX_BACKOFF_MS, MAX_RESULT_BYTES, RelayLoop, type LoopBackend } from "../server/relay-loop";
 import { StatusStore } from "../server/status-store";
@@ -139,7 +139,7 @@ describe("relay loop against a local mock relay", () => {
     const poll = relay.polls[0]!;
     assert.equal(poll.auth, `Bearer ${TOKEN}`);
     const { tools: _tools, ...rest } = poll.body as Record<string, unknown>;
-    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.3.0", capabilities: ALLOWED_TOOLS });
+    assert.deepEqual(rest, { machine_id: "office", paseo_version: "0.21.1", plugin_version: "0.3.1", capabilities: ALLOWED_TOOLS });
     assert.ok(ALLOWED_TOOLS.includes("create_profile") && ALLOWED_TOOLS.includes("update_profile"));
   });
 
@@ -235,7 +235,7 @@ describe("relay loop against a local mock relay", () => {
     await startLoop();
     await relay.waitForPolls(1);
     const body = relay.polls[0]!.body as { plugin_version: string; tools: Array<{ name: string; inputSchema: { type: string } }> };
-    assert.equal(body.plugin_version, "0.3.0");
+    assert.equal(body.plugin_version, "0.3.1");
     assert.deepEqual(body.tools.map((t) => t.name), ALLOWED_TOOLS);
     assert.ok(body.tools.every((t) => t.inputSchema.type === "object"));
   });
@@ -431,6 +431,42 @@ describe("pairing with a one-time code", () => {
     assert.ok(!logs.join("\n").includes(TOKEN), "token never logged");
   });
 
+  it("proposes a name for unbound codes and saves the name the relay assigns", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "*", JKMNPQRS: "*" } }).start();
+    let config = await writeConfig({ pairing_code: "ABCD-EFGH", relay_url: relay.url });
+    const run = (c: typeof config) =>
+      resolveCredentials({ config: c, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: "" }), status, log: () => {}, signal: new AbortController().signal, proposedName: "bobs-mac" });
+    assert.equal((await run(config))?.machineId, "bobs-mac");
+    assert.equal((relay.enrolls[0]!.body as { machine_id: string }).machine_id, "bobs-mac");
+    relay.takenNames.add("bobs-mac");
+    config = await writeConfig({ pairing_code: "JKMN-PQRS", relay_url: relay.url });
+    assert.equal((await run(config))?.machineId, "alice-1", "takes the relay's name, not the proposed one");
+    assert.equal(JSON.parse(await readFile(path, "utf8")).machine_id, "alice-1");
+  });
+
+  it("drops a proposed name when the code is bound to another name", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "alice-laptop" } }).start();
+    const config = await writeConfig({ pairing_code: "ABCDEFGH", relay_url: relay.url });
+    const creds = await resolveCredentials({ config, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: "" }), status, log: () => {}, signal: new AbortController().signal, proposedName: "bobs-mac" });
+    assert.equal(creds?.machineId, "alice-laptop");
+    assert.equal(relay.enrolls.length, 2);
+    assert.equal((relay.enrolls[1]!.body as { machine_id?: string }).machine_id, undefined);
+  });
+
+  it("stops on machine_mismatch when machine_id was set in the config", async () => {
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "alice-laptop" } }).start();
+    const config = await writeConfig({ pairing_code: "ABCDEFGH", machine_id: "bobs-mac", relay_url: relay.url });
+    const creds = await resolveCredentials({ config, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: "" }), status, log: () => {}, signal: new AbortController().signal });
+    assert.equal(creds, null);
+    assert.equal(relay.enrolls.length, 1);
+  });
+
+  it("slugs the hostname into a proposed name", () => {
+    assert.equal(proposedMachineName("Alice's MacBook Pro.local"), "alice-s-macbook-pro");
+    assert.equal(proposedMachineName("office-pc"), "office-pc");
+    assert.equal(proposedMachineName("..."), undefined);
+  });
+
   it("stops without retrying on an invalid code", async () => {
     relay = await new MockRelay({ token: TOKEN, pairingCodes: {} }).start();
     const config = await writeConfig({ relay_url: relay.url, pairing_code: "ZZZZ-ZZZZ" });
@@ -443,10 +479,10 @@ describe("pairing with a one-time code", () => {
   });
 
   it("retries on 429 and then enrolls", async () => {
-    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "alice-laptop" }, failNextEnrolls: { count: 2, status: 429 } }).start();
+    relay = await new MockRelay({ token: TOKEN, pairingCodes: { ABCDEFGH: "*" }, failNextEnrolls: { count: 2, status: 429 } }).start();
     const config = await writeConfig({ relay_url: relay.url, pairing_code: "ABCDEFGH" });
     const creds = await resolveCredentials({ config, configPath: path, relay: new RelayClient({ relayUrl: relay.url, token: "" }), status, log: () => {}, signal: new AbortController().signal, backoff: () => 10 });
-    assert.equal(creds?.machineId, "alice-laptop");
+    assert.ok(creds?.machineId);
     assert.equal(relay.enrolls.length, 3);
   });
 

@@ -12,7 +12,7 @@ The connection is **outbound only**: the plugin polls the relay over HTTPS, so y
 
 ## Team install (paseo.tomatolab.tech)
 
-You need a relay account. An admin invites you; open the invite link and set your password.
+You need the **team code** from whoever runs the relay. You don't need an invite or a password.
 
 ### Prerequisites
 
@@ -29,11 +29,16 @@ paseo plugin install ~/paseo-mcp-relay      # use the absolute path of the clone
 paseo plugin enable paseo-mcp-relay         # if `paseo plugin ls` shows it disabled
 ```
 
-### 2. Get a pairing code
+### 2. Add the connector in Claude
 
-Sign in at **https://paseo.tomatolab.tech/account**. Under "Add machine", enter a name for this machine, for example `alice-laptop`, and click "Create pairing code". You get a code like `ABCD-EFGH`. It works once and expires after 15 minutes.
+In Claude, add a custom connector with the URL **`https://paseo.tomatolab.tech/mcp`**. On the connect page, enter the **team code** and **your name**. The relay creates your account and shows:
 
-### 3. Put the code in the config
+- an **account key** (`PSA-…`). Keep it somewhere safe; you need it to connect again later.
+- a **pairing code** like `ABCD-EFGH`. It works once and expires after **30 minutes**.
+
+Leave that page open for the next step.
+
+### 3. Put the pairing code in the config
 
 ```bash
 mkdir -p ~/.paseo-mcp-relay && chmod 700 ~/.paseo-mcp-relay
@@ -42,7 +47,11 @@ chmod 600 ~/.paseo-mcp-relay/config.json
 paseo plugin reload paseo-mcp-relay
 ```
 
-On start, the plugin trades the code for this machine's own token. It writes `token` and `machine_id` into the config (mode 600) and removes `pairing_code`. You never handle the token yourself.
+Then click **"กลับไปที่ Claude"** (back to Claude) on the connect page.
+
+On start, the plugin trades the code for this machine's own token. It proposes this computer's hostname as the machine name, for example `alices-macbook-pro`. The relay keeps that name if it's free; otherwise it picks one such as `alice-2`. The plugin saves the token and the name the relay chose into the config (mode 600) and removes `pairing_code`. You never handle the token yourself.
+
+To choose the name yourself, add `"machine_id": "my-laptop"` next to `pairing_code`. If the name is taken by someone else, pairing fails and tells you so.
 
 ### 4. Check that it connects
 
@@ -51,26 +60,26 @@ paseo plugin logs paseo-mcp-relay
 ```
 
 ```
-[mcp-relay] paired as machine "alice-laptop" (owner alice); token saved to config
-[mcp-relay] started for machine "alice-laptop" -> paseo.tomatolab.tech
-[mcp-relay alice-laptop] token verified for machine "alice-laptop" (owner alice)
+[mcp-relay] paired as machine "alices-macbook-pro" (owner alice); token saved to config
+[mcp-relay] started for machine "alices-macbook-pro" -> paseo.tomatolab.tech
+[mcp-relay alices-macbook-pro] token verified for machine "alices-macbook-pro" (owner alice)
 ```
 
-The Paseo sidebar shows **Relay · alice-laptop (alice)**. Your `/account` page lists the machine as online.
+The Paseo sidebar shows **Relay · alices-macbook-pro (alice)**. In Claude, ask it to list your Paseo machines. Claude sees only your own machines.
 
-### 5. Add the connector in Claude
+### More machines or a new code
 
-In Claude, add a custom connector with the URL **`https://paseo.tomatolab.tech/mcp`** and sign in with your relay username and password. Claude sees only your own machines.
+Ask Claude **"ขอรหัสจับคู่ Paseo ใหม่"** ("give me a new Paseo pairing code"). The relay's `create_pairing_code` tool gives a fresh 30-minute code. Then repeat step 3 on that machine. Accounts with a password can also create codes at https://paseo.tomatolab.tech/account.
 
 ### Troubleshooting
 
 | Log / panel shows | Meaning | Fix |
 | --- | --- | --- |
 | `not started: config file not found` | No config file | Do step 3 |
-| `pairing failed: pairing code is invalid, expired or already used` | Bad, expired or already-used code | Create a new code (step 2), put it in the config, reload |
-| `pairing failed: machine name is already taken` | Someone else owns that name | Pick another name on `/account` |
+| `pairing failed: pairing code is invalid, expired or already used` | Bad, expired (30 min) or already-used code | Ask Claude for a new code, put it in the config, reload |
+| `pairing failed: machine name is already taken` | Someone else owns the `machine_id` you set | Remove `machine_id` from the config, or choose another name |
 | `pairing attempt failed (… 429)` | Too many wrong codes from your network | The plugin waits and retries on its own |
-| `stopped polling: token rejected (HTTP 401): … re-pair` / panel "re-pair needed" | The machine was removed, or paired again on another install, which cancels this token | Create a new code, replace the config with `{"pairing_code": "NEW-CODE"}` (a leftover `token` would take priority over the code), then reload |
+| `stopped polling: token rejected (HTTP 401): … re-pair` / panel "re-pair needed" | The machine was removed, or paired again on another install, which cancels this token | Ask Claude for a new code, replace the config with `{"pairing_code": "NEW-CODE"}` (a leftover `token` would take priority over the code), then reload |
 | `token belongs to machine "X", but config machine_id is "Y"` | Config edited by hand | Set `machine_id` to `X`, or re-pair |
 | `network error (ECONNREFUSED)` / `request timed out` | Relay not reachable | Check `relay_url` and your network; the plugin keeps retrying, waiting up to 60 s between tries |
 
@@ -81,8 +90,8 @@ The config is `~/.paseo-mcp-relay/config.json`. It sits outside the plugin folde
 | Key | Meaning |
 | --- | --- |
 | `relay_url` | Relay base URL. Default `https://paseo.tomatolab.tech`. Must be `https://`; plain `http://` is accepted only for `localhost`. |
-| `pairing_code` | One-time code from the relay. Used only when there is no `token`; removed after pairing. |
-| `machine_id` | This machine's name. Written by pairing. If set by hand, it must be the name the relay has for the token. |
+| `pairing_code` | One-time code from the relay (valid 30 min). Used only when there is no `token`; removed after pairing. |
+| `machine_id` | This machine's name. Pairing writes the name the relay assigned. Optional before pairing (otherwise the hostname is proposed). With a `token`, it must be the token's machine. |
 | `token` | This machine's token. Written by pairing, and sent only in the `Authorization: Bearer` header. When a token is present, `pairing_code` is ignored. |
 | `daemon_url` | Local Paseo daemon address. Default `127.0.0.1:6767`. |
 | `daemon_password` | Only if your local daemon has a password. |
@@ -120,7 +129,7 @@ Arguments are strict: unknown keys fail with `invalid_args`. The plugin sends th
 
 For anyone writing or running a relay. Every call except `/plugin/enroll` sends `Authorization: Bearer <token>`, and the relay maps each token to one machine name.
 
-- `POST /plugin/enroll` (no auth), body `{"pairing_code", "machine_id"?, "plugin_version"?}`, returns `200 {"machine_id", "owner", "token"}`. A `401`/`409` is final: the plugin shows the error and stops. On `429`/`5xx` it waits (`Retry-After` if given) and tries again.
+- `POST /plugin/enroll` (no auth), body `{"pairing_code", "machine_id"?, "plugin_version"?}`, returns `200 {"machine_id", "owner", "token"}`. `machine_id` is the configured name or, failing that, the hostname. The plugin saves the `machine_id` the relay returns. If only a hostname was proposed and the code is bound to another name (`409 machine_mismatch`), the plugin retries once without a name. A `401`/`409` is final: the plugin shows the error and stops. On `429`/`5xx` it waits (`Retry-After` if given) and tries again.
 - `GET /plugin/health` → `200 {"ok": true, "machine": "<name>", "owner"?: "<user>", "server_time": "<ISO>"}`. The plugin calls it before the first poll. If `machine` differs from `machine_id`, it doesn't poll.
 - A `401`/`403` on health or poll means the token was revoked. The plugin stops and shows "re-pair needed" instead of retrying.
 - `POST /plugin/poll`, body `{"machine_id", "paseo_version", "plugin_version", "capabilities": [...], "tools": [{name, description, inputSchema}]}`. The relay holds the request for up to 25 s, then answers `200 {"command": {"id", "tool", "args", "expires_at"}}` or `204`. The client times out at 35 s, and on 429 it waits for `Retry-After`.
